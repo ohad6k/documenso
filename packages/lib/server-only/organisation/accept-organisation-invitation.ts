@@ -1,3 +1,4 @@
+import { isPriceSeatsBased } from '@documenso/ee/server-only/stripe/is-price-seats-based';
 import {
   assertMemberCountWithinCap,
   syncMemberCountWithStripeSeatPlan,
@@ -97,21 +98,29 @@ export const acceptOrganisationInvitation = async ({ token }: AcceptOrganisation
     }
   }
 
+  // Whether the claim's member cap applies is decided here, before the transaction, because it can
+  // need a Stripe lookup that must not run while the organisation row is locked.
+  const { subscription, organisationClaim } = organisation;
+  const isMemberCapEnforced =
+    IS_BILLING_ENABLED() &&
+    organisationClaim.memberCount !== 0 &&
+    !(subscription && (await isPriceSeatsBased(subscription.priceId)));
+
   // Concurrent accepts for one organisation are serialized on the organisation row, so the member
   // cap is checked against the committed member count and not against the list read above.
   await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT "id" FROM "Organisation" WHERE "id" = ${organisation.id} FOR NO KEY UPDATE`;
 
-    if (IS_BILLING_ENABLED()) {
+    if (isMemberCapEnforced) {
       const currentMemberCount = await tx.organisationMember.count({
         where: { organisationId: organisation.id },
       });
 
-      await assertMemberCountWithinCap(
-        organisation.subscription,
-        organisation.organisationClaim,
-        currentMemberCount + 1,
-      );
+      if (currentMemberCount + 1 > organisationClaim.memberCount) {
+        throw new AppError(AppErrorCode.LIMIT_EXCEEDED, {
+          message: 'Maximum member count reached',
+        });
+      }
     }
 
     // Todo: Logging
