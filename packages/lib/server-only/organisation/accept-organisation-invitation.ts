@@ -3,7 +3,7 @@ import {
   syncMemberCountWithStripeSeatPlan,
 } from '@documenso/ee/server-only/stripe/update-subscription-item-quantity';
 import { prisma } from '@documenso/prisma';
-import type { OrganisationGroup, OrganisationMemberRole } from '@prisma/client';
+import type { OrganisationGroup, OrganisationMemberRole, Prisma } from '@prisma/client';
 import { OrganisationGroupType, OrganisationMemberInviteStatus, SubscriptionStatus } from '@prisma/client';
 
 import { IS_BILLING_ENABLED } from '../../constants/app';
@@ -97,20 +97,48 @@ export const acceptOrganisationInvitation = async ({ token }: AcceptOrganisation
     }
   }
 
-  // Todo: Logging
-  await addUserToOrganisation({
-    userId: user.id,
-    organisationId: organisation.id,
-    organisationGroups: organisation.groups,
-    organisationMemberRole: organisationMemberInvite.organisationRole,
+  // Concurrent accepts for one organisation are serialized on the organisation row, so the member
+  // cap is checked against the committed member count and not against the list read above.
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Organisation" WHERE "id" = ${organisation.id} FOR NO KEY UPDATE`;
+
+    if (IS_BILLING_ENABLED()) {
+      const currentMemberCount = await tx.organisationMember.count({
+        where: { organisationId: organisation.id },
+      });
+
+      await assertMemberCountWithinCap(
+        organisation.subscription,
+        organisation.organisationClaim,
+        currentMemberCount + 1,
+      );
+    }
+
+    // Todo: Logging
+    await addUserToOrganisation({
+      userId: user.id,
+      organisationId: organisation.id,
+      organisationGroups: organisation.groups,
+      organisationMemberRole: organisationMemberInvite.organisationRole,
+      bypassEmail: true,
+      tx,
+    });
+
+    await tx.organisationMemberInvite.update({
+      where: {
+        id: organisationMemberInvite.id,
+      },
+      data: {
+        status: OrganisationMemberInviteStatus.ACCEPTED,
+      },
+    });
   });
 
-  await prisma.organisationMemberInvite.update({
-    where: {
-      id: organisationMemberInvite.id,
-    },
-    data: {
-      status: OrganisationMemberInviteStatus.ACCEPTED,
+  await jobs.triggerJob({
+    name: 'send.organisation-member-joined.email',
+    payload: {
+      organisationId: organisation.id,
+      memberUserId: user.id,
     },
   });
 };
@@ -121,12 +149,14 @@ export const addUserToOrganisation = async ({
   organisationGroups,
   organisationMemberRole,
   bypassEmail = false,
+  tx,
 }: {
   userId: number;
   organisationId: string;
   organisationGroups: OrganisationGroup[];
   organisationMemberRole: OrganisationMemberRole;
   bypassEmail?: boolean;
+  tx?: Prisma.TransactionClient;
 }) => {
   const organisationGroupToUse = organisationGroups.find(
     (group) =>
@@ -139,7 +169,7 @@ export const addUserToOrganisation = async ({
     });
   }
 
-  await prisma.organisationMember.create({
+  await (tx ?? prisma).organisationMember.create({
     data: {
       id: generateDatabaseId('member'),
       userId,
